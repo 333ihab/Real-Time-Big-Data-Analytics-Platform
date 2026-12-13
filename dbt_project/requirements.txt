@@ -1,0 +1,4 @@
+# dbt toolchain for dbt_project/ (separate from the root requirements.txt used by
+# the Python producer/consumer). Requires Python 3.10-3.13 (tested with 3.12).
+dbt-core==1.12.8
+dbt-trino==1.12.0

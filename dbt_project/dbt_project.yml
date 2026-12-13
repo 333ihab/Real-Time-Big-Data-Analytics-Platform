@@ -1,0 +1,44 @@
+name: csc5355_analytics
+version: "1.0.0"
+config-version: 2
+profile: csc5355_analytics
+
+model-paths: ["models"]
+macro-paths: ["macros"]
+test-paths: ["tests"]
+target-path: "target"
+clean-targets: ["target"]
+
+# Data-quality rules shared with the Silver quarantine step
+# (sql/silver/01_quarantine_invalid_events.sql). Keep both in sync.
+vars:
+  valid_http_methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
+  min_http_status_code: 100
+  max_http_status_code: 599
+  unknown_server_label: "unknown"
+
+models:
+  csc5355_analytics:
+    staging:
+      +schema: dbt_staging
+      +materialized: view
+    intermediate:
+      +schema: dbt_intermediate
+      +materialized: view
+    marts:
+      +schema: gold
+      +materialized: table
+      # CREATE OR REPLACE TABLE: one atomic Iceberg commit per run, previous
+      # snapshots kept (time travel). No DROP / rename of the existing table.
+      +on_table_exists: replace
+      +properties:
+        format: "'PARQUET'"
+        format_version: "2"
+        compression_codec: "'ZSTD'"
+
+tests:
+  csc5355_analytics:
+    +severity: error
+
+flags:
+  require_certificate_validation: true

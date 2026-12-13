@@ -1,0 +1,48 @@
+{
+  "name": "iceberg-sink-bronze-access-logs",
+  "config": {
+    "connector.class": "org.apache.iceberg.connect.IcebergSinkConnector",
+    "tasks.max": "1",
+    "topics": "csc5355.public.access_logs",
+
+    "key.converter": "org.apache.kafka.connect.json.JsonConverter",
+    "key.converter.schemas.enable": "true",
+    "value.converter": "org.apache.kafka.connect.json.JsonConverter",
+    "value.converter.schemas.enable": "true",
+
+    "transforms": "kafkaMeta",
+    "transforms.kafkaMeta.type": "org.apache.kafka.connect.transforms.InsertField$Value",
+    "transforms.kafkaMeta.topic.field": "_kafka_topic",
+    "transforms.kafkaMeta.partition.field": "_kafka_partition",
+    "transforms.kafkaMeta.offset.field": "_kafka_offset",
+    "transforms.kafkaMeta.timestamp.field": "_kafka_ts",
+
+    "iceberg.tables": "bronze.access_logs_cdc",
+    "iceberg.tables.auto-create-enabled": "true",
+    "iceberg.tables.evolve-schema-enabled": "true",
+    "iceberg.table.bronze.access_logs_cdc.partition-by": "day(_kafka_ts)",
+
+    "iceberg.tables.auto-create-props.format-version": "2",
+    "iceberg.tables.auto-create-props.write.format.default": "parquet",
+    "iceberg.tables.auto-create-props.write.parquet.compression-codec": "zstd",
+    "iceberg.tables.auto-create-props.write.target-file-size-bytes": "134217728",
+    "iceberg.tables.auto-create-props.write.metadata.delete-after-commit.enabled": "true",
+    "iceberg.tables.auto-create-props.write.metadata.previous-versions-max": "100",
+
+    "iceberg.control.topic": "csc5355-iceberg-control",
+    "iceberg.control.commit.interval-ms": "60000",
+    "iceberg.control.commit.timeout-ms": "30000",
+
+    "iceberg.catalog.type": "rest",
+    "iceberg.catalog.uri": "http://iceberg-rest:8181",
+    "iceberg.catalog.warehouse": "iceberg",
+    "iceberg.catalog.io-impl": "org.apache.iceberg.aws.s3.S3FileIO",
+    "iceberg.catalog.s3.endpoint": "http://minio:9000",
+    "iceberg.catalog.s3.path-style-access": "true",
+    "iceberg.catalog.client.region": "us-east-1",
+
+    "errors.tolerance": "none",
+    "errors.log.enable": "true",
+    "errors.log.include.messages": "false"
+  }
+}

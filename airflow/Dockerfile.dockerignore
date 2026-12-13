@@ -1,0 +1,3 @@
+# Send only what the image needs (never .env files, data, plugins or venvs).
+*
+!dbt_project/requirements.txt

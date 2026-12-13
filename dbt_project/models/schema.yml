@@ -1,0 +1,302 @@
+version: 2
+
+# ---------------------------------------------------------------------------
+# Sources: tables built outside dbt by the Phase 3 SQL pipeline (sql/silver,
+# sql/gold). dbt only reads them.
+# ---------------------------------------------------------------------------
+sources:
+  - name: silver
+    database: iceberg
+    schema: silver
+    description: >
+      Silver layer built from the Bronze CDC log (iceberg.bronze.access_logs_cdc)
+      by sql/silver/*.sql. Holds the latest valid state per source record and the
+      quarantine of rejected CDC events.
+    tables:
+      - name: access_logs
+        description: >
+          Current state of public.access_logs: one row per live record, after
+          applying inserts, updates and deletes in LSN order. Invalid and duplicate
+          events are excluded (they are in access_logs_quarantine).
+        columns:
+          - name: id
+            description: Primary key of the source record.
+            data_tests: [not_null, unique]
+          - name: event_id
+            description: Business event identifier from the source.
+            data_tests: [not_null]
+          - name: method
+            description: HTTP method (validated by the quarantine rules).
+            data_tests:
+              - not_null
+              - accepted_values:
+                  arguments:
+                    values: "{{ var('valid_http_methods') }}"
+          - name: status_code
+            description: HTTP status code (100-599, validated by the quarantine rules).
+            data_tests: [not_null]
+          - name: response_time_ms
+            description: Response time in milliseconds (never negative in Silver).
+          - name: server_id
+            description: >
+              Server that handled the request. NULL for records written before the
+              column was added to the source (2026-12-10); never filled in.
+          - name: created_at
+            description: Request time (UTC), converted from Debezium's microsecond epoch.
+            data_tests: [not_null]
+          - name: cdc_op
+            description: CDC operation of the event that produced the row (deletes are never present).
+            data_tests:
+              - not_null
+              - accepted_values:
+                  arguments:
+                    values: ["c", "u", "r"]
+          - name: cdc_lsn
+            description: PostgreSQL WAL LSN of that event.
+            data_tests: [not_null]
+          - name: kafka_offset
+            description: Kafka offset of that event in the CDC topic.
+            data_tests: [not_null]
+
+      - name: access_logs_quarantine
+        description: >
+          Every rejected Bronze CDC event, one row per Kafka record, with the
+          reasons (dq_reasons) and the raw before/after images. Nothing is dropped
+          without a record here.
+        columns:
+          - name: kafka_offset
+            description: Kafka offset of the rejected event.
+            data_tests: [not_null]
+          - name: dq_reasons
+            description: Data-quality rules the event broke.
+            data_tests: [not_null]
+
+  - name: gold_sql
+    database: iceberg
+    schema: gold
+    description: >
+      Gold tables built by the Phase 3 SQL scripts (sql/gold/01_refresh_gold.sql).
+      Used only to prove that the dbt marts reproduce them.
+    tables:
+      - name: daily_traffic
+        description: Requests per day and method (Phase 3 SQL).
+      - name: status_code_summary
+        description: Requests per status code (Phase 3 SQL).
+      - name: server_performance
+        description: Response-time statistics per day and server (Phase 3 SQL).
+      - name: hourly_traffic
+        description: Requests per hour and server (Phase 3 SQL).
+
+# ---------------------------------------------------------------------------
+# Models
+# ---------------------------------------------------------------------------
+models:
+  # ---------------------------------------------------------------- staging
+  - name: stg_access_logs
+    description: >
+      Cleaned and standardised Silver records, one row per live record. Adds the
+      derived attributes used downstream (dates, status class, server label). No
+      rows are filtered: rows that break a rule fail the tests instead.
+    columns:
+      - name: id
+        description: Primary key of the source record.
+        data_tests: [not_null, unique]
+      - name: event_id
+        description: Business event identifier.
+        data_tests: [not_null]
+      - name: ip_address
+        description: Client IP address (blank becomes NULL).
+      - name: method
+        description: HTTP method.
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: "{{ var('valid_http_methods') }}"
+      - name: endpoint
+        description: Requested endpoint (blank becomes NULL).
+      - name: status_code
+        description: HTTP status code.
+        data_tests: [not_null]
+      - name: status_class
+        description: informational / success / redirect / client_error / server_error.
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ["informational", "success", "redirect", "client_error", "server_error"]
+      - name: is_server_error
+        description: TRUE for 5xx status codes.
+        data_tests: [not_null]
+      - name: response_time_ms
+        description: Response time in milliseconds.
+      - name: server_id
+        description: Source server_id, NULL when unknown (kept as is).
+      - name: server_label
+        description: server_id, or 'unknown' when it is NULL. Grouping label only.
+        data_tests: [not_null]
+      - name: request_ts
+        description: Request time (UTC).
+        data_tests: [not_null]
+      - name: request_date
+        description: Request date (UTC).
+        data_tests: [not_null]
+      - name: request_hour
+        description: Request time truncated to the hour (UTC).
+        data_tests: [not_null]
+      - name: cdc_op
+        description: CDC operation of the event that produced the row.
+      - name: cdc_lsn
+        description: WAL LSN of that event.
+      - name: cdc_tx_id
+        description: PostgreSQL transaction id of that event.
+      - name: kafka_offset
+        description: Kafka offset of that event.
+
+  # ------------------------------------------------------------ intermediate
+  - name: int_daily_traffic
+    description: Requests per day and HTTP method, with the day's total.
+    data_tests:
+      - unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [request_date, method]
+  - name: int_status_codes
+    description: Requests per status code, with status class and percentage of all requests.
+    columns:
+      - name: status_code
+        data_tests: [not_null, unique]
+  - name: int_server_performance
+    description: Request count, response-time statistics and 5xx errors per day and server.
+    data_tests:
+      - unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [request_date, server_id]
+  - name: int_hourly_traffic
+    description: Request count and average response time per hour and server.
+    data_tests:
+      - unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [request_hour, server_id]
+
+  # ------------------------------------------------------------------ marts
+  - name: mart_daily_traffic
+    description: >
+      Published daily traffic per HTTP method. Reproduces gold.daily_traffic
+      (sql/gold/01_refresh_gold.sql) for the same Silver data.
+    data_tests:
+      - unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [request_date, method]
+    columns:
+      - name: request_date
+        description: Request date (UTC).
+        data_tests: [not_null]
+      - name: method
+        description: HTTP method.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_access_logs')
+                field: method
+      - name: request_count
+        description: Requests for this date and method.
+        data_tests: [not_null]
+      - name: day_total_requests
+        description: Requests for this date, all methods.
+        data_tests: [not_null]
+      - name: refreshed_at
+        description: When dbt built the table.
+
+  - name: mart_status_code_summary
+    description: >
+      Published request counts per HTTP status code. Reproduces
+      gold.status_code_summary.
+    columns:
+      - name: status_code
+        description: HTTP status code.
+        data_tests:
+          - not_null
+          - unique
+          - relationships:
+              arguments:
+                to: ref('stg_access_logs')
+                field: status_code
+      - name: status_class
+        description: informational / success / redirect / client_error / server_error.
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ["informational", "success", "redirect", "client_error", "server_error"]
+      - name: request_count
+        description: Requests with this status code.
+        data_tests: [not_null]
+      - name: pct_of_requests
+        description: Share of all requests, in percent (4 decimals).
+        data_tests: [not_null]
+      - name: refreshed_at
+        description: When dbt built the table.
+
+  - name: mart_server_performance
+    description: >
+      Published response-time statistics and 5xx errors per day and server.
+      Reproduces gold.server_performance. Server 'unknown' = records without server_id.
+    data_tests:
+      - unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [request_date, server_id]
+    columns:
+      - name: request_date
+        description: Request date (UTC).
+        data_tests: [not_null]
+      - name: server_id
+        description: Server, or 'unknown'.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_access_logs')
+                field: server_label
+      - name: request_count
+        description: Requests for this date and server.
+        data_tests: [not_null]
+      - name: avg_response_time_ms
+        description: Average response time (4 decimals).
+      - name: min_response_time_ms
+        description: Minimum response time.
+      - name: max_response_time_ms
+        description: Maximum response time.
+      - name: server_error_count
+        description: Requests with a 5xx status.
+        data_tests: [not_null]
+      - name: refreshed_at
+        description: When dbt built the table.
+
+  - name: mart_hourly_traffic
+    description: >
+      Published requests and average response time per hour and server.
+      Reproduces gold.hourly_traffic.
+    data_tests:
+      - unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [request_hour, server_id]
+    columns:
+      - name: request_hour
+        description: Request time truncated to the hour (UTC).
+        data_tests: [not_null]
+      - name: server_id
+        description: Server, or 'unknown'.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_access_logs')
+                field: server_label
+      - name: request_count
+        description: Requests for this hour and server.
+        data_tests: [not_null]
+      - name: avg_response_time_ms
+        description: Average response time (4 decimals).
+      - name: refreshed_at
+        description: When dbt built the table.

@@ -1,0 +1,35 @@
+# dbt connection profile. No secrets in this file: every connection setting
+# comes from an environment variable, with local-development defaults.
+#
+#   TRINO_HOST      default localhost
+#   TRINO_PORT      default 8080
+#   TRINO_USER      default dbt        (Trino in this project has no authentication)
+#   TRINO_CATALOG   default iceberg
+#   DBT_DEV_SCHEMA  default dbt_dev    (dev target: every model lands in this schema)
+#
+# If Trino authentication is enabled later, add `method: ldap` and
+# `password: "{{ env_var('TRINO_PASSWORD') }}"` here. Never write the value itself.
+csc5355_analytics:
+  target: dev
+  outputs:
+    dev:
+      type: trino
+      method: none
+      host: "{{ env_var('TRINO_HOST', 'localhost') }}"
+      port: "{{ env_var('TRINO_PORT', '8080') | int }}"
+      user: "{{ env_var('TRINO_USER', 'dbt') }}"
+      http_scheme: http
+      database: "{{ env_var('TRINO_CATALOG', 'iceberg') }}"
+      schema: "{{ env_var('DBT_DEV_SCHEMA', 'dbt_dev') }}"
+      threads: 2
+    prod:
+      type: trino
+      method: none
+      host: "{{ env_var('TRINO_HOST', 'localhost') }}"
+      port: "{{ env_var('TRINO_PORT', '8080') | int }}"
+      user: "{{ env_var('TRINO_USER', 'dbt') }}"
+      http_scheme: http
+      database: "{{ env_var('TRINO_CATALOG', 'iceberg') }}"
+      # prod: models use their configured schema (dbt_staging, dbt_intermediate, gold)
+      schema: dbt_prod
+      threads: 2

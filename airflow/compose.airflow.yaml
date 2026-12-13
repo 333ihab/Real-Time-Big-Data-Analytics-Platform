@@ -1,0 +1,169 @@
+# Apache Airflow 3.3.2 for the CSC5355 data platform (Phase 5).
+#
+# Deployed as a SEPARATE Compose project ("csc5355-airflow") that joins the data
+# platform's existing network as an external network. Starting, stopping or
+# rebuilding Airflow therefore never recreates or restarts the platform services
+# (PostgreSQL, Kafka, Kafka Connect, Silo, Iceberg REST catalog, Trino).
+#
+#   docker compose -f airflow/compose.airflow.yaml up -d --build
+#
+# Based on the official docker-compose.yaml of Airflow 3.3.2, reduced for one
+# laptop: LocalExecutor (no Celery, Redis, workers or triggerer).
+# Secrets come from airflow/.env (git-ignored; template: airflow/.env.example).
+
+name: csc5355-airflow
+
+x-airflow-common: &airflow-common
+  build:
+    context: ..
+    dockerfile: airflow/Dockerfile
+  image: csc5355-airflow:3.3.2
+  env_file:
+    - .env
+  environment: &airflow-common-env
+    TZ: UTC
+    AIRFLOW__CORE__DEFAULT_TIMEZONE: utc
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__CORE__PARALLELISM: "4"
+    AIRFLOW__CORE__MAX_ACTIVE_TASKS_PER_DAG: "4"
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+    AIRFLOW__CORE__AUTH_MANAGER: airflow.providers.fab.auth_manager.fab_auth_manager.FabAuthManager
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-apiserver:8080/execution/
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:${AIRFLOW_DB_PASSWORD}@airflow-postgres/airflow
+    AIRFLOW__API__WORKERS: "1"
+    AIRFLOW__API_AUTH__JWT_ISSUER: csc5355-airflow
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+    # Connection to Trino (no authentication in this project; catalog iceberg)
+    AIRFLOW_CONN_TRINO_DEFAULT: '{"conn_type": "trino", "host": "trino", "port": 8080, "login": "airflow", "extra": {"catalog": "iceberg", "protocol": "http"}}'
+    # Platform endpoints and project paths used by the DAGs
+    CSC5355_TRINO_URL: http://trino:8080
+    CSC5355_CONNECT_URL: http://kafka-connect:8083
+    CSC5355_SQL_DIR: /opt/airflow/project/sql
+    CSC5355_DBT_DIR: /opt/airflow/dbt_project
+    CSC5355_DBT_BIN: /opt/dbt-venv/bin/dbt
+    # dbt profile (dbt_project/profiles.yml reads these)
+    TRINO_HOST: trino
+    TRINO_PORT: "8080"
+    TRINO_USER: dbt
+    TRINO_CATALOG: iceberg
+    DBT_PROFILES_DIR: /opt/airflow/dbt_project
+    DBT_SEND_ANONYMOUS_USAGE_STATS: "false"
+    DBT_USE_COLORS: "false"
+  volumes:
+    - ./dags:/opt/airflow/dags:ro
+    - ../sql:/opt/airflow/project/sql:ro
+    - ../dbt_project:/opt/airflow/dbt_project:ro
+    - airflow-logs:/opt/airflow/logs
+  user: "${AIRFLOW_UID:-50000}:0"
+  networks:
+    - default
+    - platform
+  depends_on: &airflow-common-depends-on
+    airflow-postgres:
+      condition: service_healthy
+
+services:
+  airflow-postgres:
+    image: postgres:16-alpine
+    container_name: csc5355-airflow-postgres
+    environment:
+      TZ: UTC
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: ${AIRFLOW_DB_PASSWORD}
+      POSTGRES_DB: airflow
+    volumes:
+      - airflow-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "airflow", "-d", "airflow"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+    mem_limit: 256m
+    networks:
+      - default
+
+  airflow-init:
+    <<: *airflow-common
+    container_name: csc5355-airflow-init
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        set -e
+        mkdir -p /opt/airflow/logs
+        chown -R "${AIRFLOW_UID:-50000}:0" /opt/airflow/logs
+        /entrypoint airflow version
+    environment:
+      <<: *airflow-common-env
+      _AIRFLOW_DB_MIGRATE: "true"
+      _AIRFLOW_WWW_USER_CREATE: "true"
+    user: "0:0"
+    restart: "no"
+
+  airflow-apiserver:
+    <<: *airflow-common
+    container_name: csc5355-airflow-apiserver
+    command: api-server
+    ports:
+      - "8090:8080"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/api/v2/monitor/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    restart: unless-stopped
+    mem_limit: 1g
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: csc5355-airflow-scheduler
+    command: scheduler
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8974/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    restart: unless-stopped
+    # LocalExecutor: task processes (SQL runner, dbt) run inside this container
+    mem_limit: 1536m
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-dag-processor:
+    <<: *airflow-common
+    container_name: csc5355-airflow-dag-processor
+    command: dag-processor
+    healthcheck:
+      # no HTTP health endpoint for this component: CLI check, every 60 s to limit load
+      test: ["CMD-SHELL", 'airflow jobs check --job-type DagProcessorJob --hostname "$${HOSTNAME}"']
+      interval: 60s
+      timeout: 30s
+      retries: 5
+      start_period: 60s
+    restart: unless-stopped
+    mem_limit: 768m
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+networks:
+  # Existing data-platform network (created by the main compose.yaml). Joined only.
+  platform:
+    external: true
+    name: csc5355-dataplatform_default
+
+volumes:
+  airflow-postgres-data:
+  airflow-logs:

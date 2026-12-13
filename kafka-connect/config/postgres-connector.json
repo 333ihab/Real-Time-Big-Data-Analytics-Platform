@@ -1,0 +1,27 @@
+
+{
+  "name": "postgres-cdc",
+  "config": {
+    "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+    "tasks.max": "1",
+
+    "database.hostname": "postgres",
+    "database.port": "5432",
+    "database.user": "debezium_user",
+    "database.password": "IhabOwnStrongPassword2026!",
+    "database.dbname": "platform",
+
+    "topic.prefix": "csc5355",
+
+    "plugin.name": "pgoutput",
+    "slot.name": "csc5355_debezium_slot",
+    "publication.name": "dbz_publication",
+    "publication.autocreate.mode": "disabled",
+
+    "schema.include.list": "public",
+    "table.include.list": "public.access_logs",
+
+    "snapshot.mode": "initial",
+    "tombstones.on.delete": "false"
+  }
+}
